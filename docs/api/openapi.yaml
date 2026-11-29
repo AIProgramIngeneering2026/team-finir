@@ -125,6 +125,8 @@ paths:
                   code: idempotency_key_reused
                   message: Idempotency-Key already used with a different request
                   details: { field: Idempotency-Key, scan_id: 0f8c2f0e-5c1b-4d0b-9b8e-3f2a1c7d9e10 }
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/Internal'
 
@@ -169,6 +171,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/Internal'
 
@@ -193,6 +197,8 @@ paths:
                 $ref: '#/components/schemas/Scan'
         '404':
           $ref: '#/components/responses/ScanNotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/Internal'
 
@@ -229,6 +235,8 @@ paths:
                   code: scan_finished
                   message: scan is already finished
                   details: { status: done }
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '500':
           $ref: '#/components/responses/Internal'
 
@@ -244,6 +252,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 
   /readyz:
     get:
@@ -264,6 +274,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 
 components:
   parameters:
@@ -316,6 +328,12 @@ components:
               details: { field: id }
     Internal:
       description: Внутренняя ошибка, код `internal`. Подробности — в логах по `X-Request-ID`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    MethodNotAllowed:
+      description: HTTP-метод не поддерживается для этого пути, код `invalid_params`.
       content:
         application/json:
           schema:

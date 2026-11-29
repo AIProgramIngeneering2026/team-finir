@@ -40,7 +40,7 @@ VulnScout делает эту проверку одним запросом к AP
 - REST API с контрактом OpenAPI: создание скана (идемпотентно), статус и отчёт, отмена, история по проекту
 - Разбор манифестов: `go.mod` и `package-lock.json` за единым контрактом `Parser`
 - Поиск уязвимостей в OSV.dev через адаптер: timeout, ограниченный retry, fake для тестов
-- Хранилище с миграциями: PostgreSQL к практике 7
+- Хранилище с PostgreSQL и версионируемыми миграциями goose
 - Логи с correlation ID, health check, конфигурация из окружения
 - Запуск одной командой: `docker compose up`
 
@@ -67,4 +67,26 @@ Go 1.26, PostgreSQL, `goose` (миграции), `testing` + testcontainers-go, 
 ```sh
 go test -race ./...
 ```
+
+## API и PostgreSQL (практика 4)
+
+Сервис запускается локально на `:8080`. Для подключения задайте `DATABASE_URL`, адрес можно изменить через `ADDR`.
+При старте goose применяет миграции из `internal/storage/postgres/migrations`, после чего сервис восстанавливает прерванные
+сканы. Ядро не импортирует хранилище: API использует порт `ports.Store`; PostgreSQL — production-адаптер, а
+in-memory адаптер остаётся для быстрых модульных тестов. Проверка манифеста выполняется в фоне через OSV.dev.
+API-контракт находится в `docs/api/openapi.yaml`.
+
+```sh
+docker compose up --build
+```
+
+Одна команда запускает PostgreSQL и все тесты, включая race detector, goose миграции на пустой схеме, транзакционность, HTTP API и проверку
+совпадения маршрутов с OpenAPI:
+
+```sh
+docker compose run --build --rm tests
+```
+
+Для локального запуска тестов без Docker укажите `TEST_DATABASE_URL` для отдельной тестовой базы PostgreSQL:
+`TEST_DATABASE_URL=postgres://vulnscout:vulnscout@localhost:5432/vulnscout?sslmode=disable go test -race ./...`.
 

@@ -10,7 +10,12 @@ import (
 type Result struct {
 	Packages  []Package
 	Unchecked []Unchecked
-	Findings  []Vuln
+	Findings  []Finding
+}
+
+type Finding struct {
+	Package       Package
+	Vulnerability Vuln
 }
 
 type Dispatcher struct {
@@ -25,6 +30,12 @@ func NewDispatcher(registry *Registry, source VulnSource) *Dispatcher {
 // Run executes one complete scan. The operation is resolved before the Job is
 // claimed, so an unknown operation cannot leave a job stuck in parsing.
 func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename string, input io.Reader) (Result, error) {
+	return d.RunObserved(ctx, job, operation, filename, input, nil)
+}
+
+// RunObserved reports committed state transitions to the application layer. A
+// persistence failure ends this attempt rather than letting storage lag behind.
+func (d *Dispatcher) RunObserved(ctx context.Context, job *Job, operation, filename string, input io.Reader, observe func(State) error) (Result, error) {
 	if ctx == nil {
 		return Result{}, invalid("context", "context is required")
 	}
@@ -58,6 +69,11 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	if err != nil {
 		return Result{}, err
 	}
+	if observe != nil {
+		if err = observe(Parsing); err != nil {
+			return Result{}, d.fail(job, attempt, err)
+		}
+	}
 	runCtx := ctx
 
 	if err = job.checkAttempt(attempt); err != nil {
@@ -70,6 +86,14 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	if err = job.transitionAttempt(attempt, Querying); err != nil {
 		return Result{}, err
 	}
+	if observe != nil {
+		if err = observe(Querying); err != nil {
+			return Result{}, d.fail(job, attempt, err)
+		}
+	}
+	if err = job.checkAttempt(attempt); err != nil {
+		return Result{}, err
+	}
 	matches, unverified, err := d.source.QueryBatch(runCtx, pkgs)
 	if err != nil {
 		return Result{}, d.fail(job, attempt, err)
@@ -77,6 +101,11 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	unchecked = append(unchecked, unverified...)
 	if err = job.transitionAttempt(attempt, Enriching); err != nil {
 		return Result{}, err
+	}
+	if observe != nil {
+		if err = observe(Enriching); err != nil {
+			return Result{}, d.fail(job, attempt, err)
+		}
 	}
 	result := Result{Packages: pkgs, Unchecked: unchecked}
 	for _, match := range matches {
@@ -88,7 +117,7 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 			if getErr != nil {
 				return Result{}, d.fail(job, attempt, getErr)
 			}
-			result.Findings = append(result.Findings, vuln)
+			result.Findings = append(result.Findings, Finding{Package: match.Package, Vulnerability: vuln})
 		}
 	}
 	outcome := Done
