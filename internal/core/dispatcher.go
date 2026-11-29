@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -24,6 +25,9 @@ func NewDispatcher(registry *Registry, source VulnSource) *Dispatcher {
 // Run executes one complete scan. The operation is resolved before the Job is
 // claimed, so an unknown operation cannot leave a job stuck in parsing.
 func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename string, input io.Reader) (Result, error) {
+	if ctx == nil {
+		return Result{}, invalid("context", "context is required")
+	}
 	if job == nil {
 		return Result{}, invalid("job", "job is required")
 	}
@@ -54,15 +58,19 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	if err != nil {
 		return Result{}, err
 	}
+	runCtx := ctx
 
-	pkgs, unchecked, err := parser.Parse(ctx, input)
+	if err = job.checkAttempt(attempt); err != nil {
+		return Result{}, err
+	}
+	pkgs, unchecked, err := parser.Parse(runCtx, input)
 	if err != nil {
 		return Result{}, d.fail(job, attempt, err)
 	}
 	if err = job.transitionAttempt(attempt, Querying); err != nil {
 		return Result{}, err
 	}
-	matches, unverified, err := d.source.QueryBatch(ctx, pkgs)
+	matches, unverified, err := d.source.QueryBatch(runCtx, pkgs)
 	if err != nil {
 		return Result{}, d.fail(job, attempt, err)
 	}
@@ -73,7 +81,10 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	result := Result{Packages: pkgs, Unchecked: unchecked}
 	for _, match := range matches {
 		for _, id := range match.VulnIDs {
-			vuln, getErr := d.source.GetVuln(ctx, id, match.Package)
+			if err = job.checkAttempt(attempt); err != nil {
+				return Result{}, err
+			}
+			vuln, getErr := d.source.GetVuln(runCtx, id, match.Package)
 			if getErr != nil {
 				return Result{}, d.fail(job, attempt, getErr)
 			}
@@ -84,23 +95,20 @@ func (d *Dispatcher) Run(ctx context.Context, job *Job, operation, filename stri
 	if len(result.Unchecked) > 0 {
 		outcome = Partial
 	}
-	state, err := job.finish(attempt, outcome)
+	_, err = job.finish(attempt, outcome)
 	if err != nil {
 		return Result{}, err
-	}
-	if state == Cancelled {
-		return Result{}, nil
 	}
 	return result, nil
 }
 
 func (d *Dispatcher) fail(job *Job, attempt uint64, cause error) error {
 	state, err := job.finish(attempt, Failed)
+	if errors.Is(err, ErrCancelled) || state == Cancelled {
+		return ErrCancelled
+	}
 	if err != nil {
 		return fmt.Errorf("tool failed (%v); finalize job: %w", cause, err)
-	}
-	if state == Cancelled {
-		return nil
 	}
 	return cause
 }

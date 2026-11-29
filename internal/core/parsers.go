@@ -114,7 +114,7 @@ func (NpmLockParser) Parse(ctx context.Context, r io.Reader) ([]Package, []Unche
 	}
 	var doc struct {
 		LockfileVersion int `json:"lockfileVersion"`
-		Packages        map[string]struct {
+		Packages        *map[string]struct {
 			Version string `json:"version"`
 			Link    bool   `json:"link"`
 		} `json:"packages"`
@@ -129,9 +129,12 @@ func (NpmLockParser) Parse(ctx context.Context, r io.Reader) ([]Package, []Unche
 	if doc.LockfileVersion != 2 && doc.LockfileVersion != 3 {
 		return nil, nil, invalid("lockfileVersion", "package-lock.json must use lockfileVersion 2 or 3")
 	}
-	packages := make([]Package, 0, len(doc.Packages))
+	if doc.Packages == nil {
+		return nil, nil, &ToolError{Code: CodeManifestParse, Message: "package-lock.json: missing packages object"}
+	}
+	packages := make([]Package, 0, len(*doc.Packages))
 	unchecked := make([]Unchecked, 0)
-	for key, entry := range doc.Packages {
+	for key, entry := range *doc.Packages {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}

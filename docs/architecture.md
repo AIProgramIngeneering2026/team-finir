@@ -88,8 +88,10 @@ stateDiagram-v2
     created --> parsing: воркер взял скан
     created --> cancelled: отмена
     parsing --> querying: пакеты извлечены
+    parsing --> cancelled: отмена после разбора
     parsing --> failed: манифест не разобран
     querying --> enriching: есть ответ OSV.dev
+    querying --> cancelled: отмена после текущего запроса
     querying --> failed: OSV.dev недоступен
     enriching --> done: всё проверено
     enriching --> partial: часть не проверена
@@ -110,8 +112,8 @@ stateDiagram-v2
 скан, который обрабатывался в момент остановки, возвращается в очередь. После третьей такой попытки скан
 переходит в `failed` с ошибкой `worker_lost`.
 
-**Отмена во время работы** не прерывает обработку (см. [ADR-0003](adr/0003-cancel-without-interrupt.md)):
-скан помечается к отмене, дорабатывает и в конце вместо `done` или `partial` переходит в `cancelled`.
+**Отмена во время работы** не прерывает уже начатый вызов Tool (см. [ADR-0003](adr/0003-cancel-without-interrupt.md)):
+после возврата текущего вызова Job проверяет флаг отмены, не запускает следующий этап и переходит в `cancelled` без отчёта.
 
 ### Запрещённые переходы
 

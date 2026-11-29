@@ -5,14 +5,21 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
-type fakeSource struct{ queryErr, getErr error }
+type fakeSource struct {
+	queryErr, getErr error
+	queryCalls       *atomic.Int32
+}
 
 func (f fakeSource) QueryBatch(context.Context, []Package) ([]Match, []Unchecked, error) {
+	if f.queryCalls != nil {
+		f.queryCalls.Add(1)
+	}
 	if f.queryErr != nil {
 		return nil, nil, f.queryErr
 	}
@@ -30,6 +37,46 @@ type gatedParser struct {
 	entered chan struct{}
 	release chan struct{}
 	calls   atomic.Int32
+}
+
+type gatedSource struct {
+	entered  chan struct{}
+	release  chan struct{}
+	queryErr error
+	getCalls atomic.Int32
+}
+
+func (s *gatedSource) QueryBatch(_ context.Context, _ []Package) ([]Match, []Unchecked, error) {
+	close(s.entered)
+	<-s.release
+	if s.queryErr != nil {
+		return nil, nil, s.queryErr
+	}
+	return nil, nil, nil
+}
+
+func (s *gatedSource) GetVuln(context.Context, string, Package) (Vuln, error) {
+	s.getCalls.Add(1)
+	return Vuln{}, nil
+}
+
+type gatedEnrichmentSource struct {
+	entered  chan struct{}
+	release  chan struct{}
+	getCalls atomic.Int32
+}
+
+func (s *gatedEnrichmentSource) QueryBatch(context.Context, []Package) ([]Match, []Unchecked, error) {
+	pkg := Package{Ecosystem: "Go", Name: "example.com/lib", Version: "1.2.0"}
+	return []Match{{Package: pkg, VulnIDs: []string{"GO-1", "GO-2"}}}, nil, nil
+}
+
+func (s *gatedEnrichmentSource) GetVuln(context.Context, string, Package) (Vuln, error) {
+	if s.getCalls.Add(1) == 1 {
+		close(s.entered)
+		<-s.release
+	}
+	return Vuln{ID: "GO-1"}, nil
 }
 
 func (p *gatedParser) Name() string              { return "gomod" }
@@ -110,6 +157,19 @@ func TestNpmParserHandlesScopedAndLinkedPackages(t *testing.T) {
 	}
 }
 
+func TestNpmParserRejectsMissingPackagesObject(t *testing.T) {
+	for _, input := range []string{
+		`{"lockfileVersion":3}`,
+		`{"lockfileVersion":3,"packages":null}`,
+	} {
+		_, _, err := (NpmLockParser{}).Parse(context.Background(), strings.NewReader(input))
+		var toolErr *ToolError
+		if !errors.As(err, &toolErr) || toolErr.Code != CodeManifestParse {
+			t.Errorf("Parse(%s) error = %v, want manifest parse error", input, err)
+		}
+	}
+}
+
 func TestGoModParserAppliesReplaceAndMarksLocal(t *testing.T) {
 	input := "module app\nrequire (\n example.com/remote v1.2.0\n example.com/local v1.0.0\n)\nreplace example.com/remote => example.org/fork v1.3.0\nreplace example.com/local => ../local\n"
 	pkgs, unchecked, err := (GoModParser{}).Parse(context.Background(), strings.NewReader(input))
@@ -137,6 +197,11 @@ func TestToolFailureMovesJobToFailed(t *testing.T) {
 }
 
 func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
+	t.Run("state transition API is not public", func(t *testing.T) {
+		if _, ok := reflect.TypeOf(&Job{}).MethodByName("Transition"); ok {
+			t.Fatal("Job exposes Transition; callers could bypass attempt checks")
+		}
+	})
 	t.Run("Z1 double work", func(t *testing.T) {
 		job := NewJob()
 		if _, err := job.begin(); err != nil {
@@ -190,9 +255,28 @@ func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("cancel is preserved by restart", func(t *testing.T) {
+		job := NewJob()
+		if _, err := job.begin(); err != nil {
+			t.Fatal(err)
+		}
+		if err := job.Cancel(); err != nil {
+			t.Fatal(err)
+		}
+		if err := job.Restart(); err != nil {
+			t.Fatal(err)
+		}
+		if job.State() != Cancelled {
+			t.Fatalf("state after restart = %s, want cancelled", job.State())
+		}
+		if _, err := job.begin(); !errors.Is(err, ErrInvalidTransition) {
+			t.Fatalf("cancelled job restarted: %v", err)
+		}
+	})
 	t.Run("Z3 late result after cancel", func(t *testing.T) {
 		p := &gatedParser{entered: make(chan struct{}), release: make(chan struct{})}
-		d := NewDispatcher(registry(t, p), fakeSource{})
+		var queryCalls atomic.Int32
+		d := NewDispatcher(registry(t, p), fakeSource{queryCalls: &queryCalls})
 		job := NewJob()
 		done := make(chan error, 1)
 		go func() {
@@ -204,8 +288,8 @@ func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(p.release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
+		if err := <-done; !errors.Is(err, ErrCancelled) {
+			t.Fatalf("Run error = %v, want ErrCancelled", err)
 		}
 		if job.State() != Cancelled {
 			t.Fatalf("late Tool result changed state to %s", job.State())
@@ -213,31 +297,128 @@ func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
 		if p.calls.Load() != 1 {
 			t.Fatalf("parser calls = %d", p.calls.Load())
 		}
+		if queryCalls.Load() != 0 {
+			t.Fatalf("vulnerability source called %d times after cancellation", queryCalls.Load())
+		}
 	})
 	t.Run("Z4 two outcomes", func(t *testing.T) {
 		job := NewJob()
-		_, _ = job.begin()
-		_ = job.Transition(Failed)
-		if err := job.Transition(Done); !errors.Is(err, ErrInvalidTransition) {
+		attempt, err := job.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = job.finish(attempt, Failed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = job.finish(attempt, Done); !errors.Is(err, ErrInvalidTransition) {
 			t.Fatalf("second outcome accepted: %v", err)
 		}
 	})
 	t.Run("Z5 success without work", func(t *testing.T) {
 		job := NewJob()
-		if err := job.Transition(Done); !errors.Is(err, ErrInvalidTransition) {
+		attempt, err := job.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := job.finish(attempt, Done); !errors.Is(err, ErrInvalidTransition) {
 			t.Fatalf("success accepted: %v", err)
 		}
 	})
 	t.Run("Z6 repeat successful job", func(t *testing.T) {
 		job := NewJob()
-		_, _ = job.begin()
-		_ = job.Transition(Querying)
-		_ = job.Transition(Enriching)
-		_ = job.Transition(Done)
+		attempt, err := job.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := job.transitionAttempt(attempt, Querying); err != nil {
+			t.Fatal(err)
+		}
+		if err := job.transitionAttempt(attempt, Enriching); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := job.finish(attempt, Done); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := job.begin(); !errors.Is(err, ErrInvalidTransition) {
 			t.Fatalf("completed job restarted: %v", err)
 		}
 	})
+}
+
+func TestDispatcherCancellationWhileQueryingReturnsExplicitError(t *testing.T) {
+	source := &gatedSource{entered: make(chan struct{}), release: make(chan struct{})}
+	d := NewDispatcher(registry(t, GoModParser{}), source)
+	job := NewJob()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Run(context.Background(), job, "gomod", "go.mod", strings.NewReader("module app\n"))
+		done <- err
+	}()
+	<-source.entered
+	if err := job.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	close(source.release)
+	if err := <-done; !errors.Is(err, ErrCancelled) {
+		t.Fatalf("Run error = %v, want ErrCancelled", err)
+	}
+	if job.State() != Cancelled {
+		t.Fatalf("state = %s, want cancelled", job.State())
+	}
+	if got := source.getCalls.Load(); got != 0 {
+		t.Fatalf("GetVuln called %d times after cancellation", got)
+	}
+}
+
+func TestCancelledQueryFailureDoesNotLookSuccessful(t *testing.T) {
+	source := &gatedSource{
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		queryErr: errors.New("OSV unavailable"),
+	}
+	d := NewDispatcher(registry(t, GoModParser{}), source)
+	job := NewJob()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Run(context.Background(), job, "gomod", "go.mod", strings.NewReader("module app\n"))
+		done <- err
+	}()
+	<-source.entered
+	if err := job.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	close(source.release)
+	if err := <-done; !errors.Is(err, ErrCancelled) {
+		t.Fatalf("Run error = %v, want ErrCancelled", err)
+	}
+	if job.State() != Cancelled {
+		t.Fatalf("state = %s, want cancelled", job.State())
+	}
+}
+
+func TestCancellationBetweenEnrichmentCallsStopsNextCall(t *testing.T) {
+	source := &gatedEnrichmentSource{entered: make(chan struct{}), release: make(chan struct{})}
+	d := NewDispatcher(registry(t, GoModParser{}), source)
+	job := NewJob()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.Run(context.Background(), job, "gomod", "go.mod", strings.NewReader("module app\n"))
+		done <- err
+	}()
+	<-source.entered
+	if err := job.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	close(source.release)
+	if err := <-done; !errors.Is(err, ErrCancelled) {
+		t.Fatalf("Run error = %v, want ErrCancelled", err)
+	}
+	if got := source.getCalls.Load(); got != 1 {
+		t.Fatalf("GetVuln calls = %d, want only the in-flight call", got)
+	}
+	if job.State() != Cancelled {
+		t.Fatalf("state = %s, want cancelled", job.State())
+	}
 }
 
 func TestDispatcherAcceptsAtMostOneConcurrentRun(t *testing.T) {

@@ -21,6 +21,7 @@ const (
 
 var ErrInvalidTransition = errors.New("invalid_transition")
 var ErrStaleAttempt = errors.New("stale_job_attempt")
+var ErrCancelled = errors.New("job_cancelled")
 
 type Job struct {
 	mu              sync.Mutex
@@ -38,18 +39,11 @@ func (j *Job) State() State {
 	return j.state
 }
 
-// Transition changes state only when the P2 state diagram permits the edge.
-func (j *Job) Transition(to State) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.transitionLocked(to)
-}
-
 func (j *Job) transitionLocked(to State) error {
 	allowed := map[State]map[State]bool{
 		Created:   {Parsing: true, Cancelled: true},
-		Parsing:   {Querying: true, Failed: true, Created: true},
-		Querying:  {Enriching: true, Failed: true, Created: true},
+		Parsing:   {Querying: true, Failed: true, Cancelled: true, Created: true},
+		Querying:  {Enriching: true, Failed: true, Cancelled: true, Created: true},
 		Enriching: {Done: true, Partial: true, Failed: true, Cancelled: true, Created: true},
 	}
 	if !allowed[j.state][to] {
@@ -91,7 +85,28 @@ func (j *Job) transitionAttempt(attempt uint64, to State) error {
 	if attempt != j.attempt {
 		return ErrStaleAttempt
 	}
+	if j.cancelRequested {
+		if err := j.transitionLocked(Cancelled); err != nil {
+			return err
+		}
+		return ErrCancelled
+	}
 	return j.transitionLocked(to)
+}
+
+func (j *Job) checkAttempt(attempt uint64) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if attempt != j.attempt {
+		return ErrStaleAttempt
+	}
+	if !j.cancelRequested {
+		return nil
+	}
+	if err := j.transitionLocked(Cancelled); err != nil {
+		return err
+	}
+	return ErrCancelled
 }
 
 // finish commits exactly one terminal outcome. A requested cancellation wins
@@ -103,20 +118,10 @@ func (j *Job) finish(attempt uint64, outcome State) (State, error) {
 		return j.state, ErrStaleAttempt
 	}
 	if j.cancelRequested {
-		// Keep the declared graph valid even when cancellation races with an
-		// early Tool error: advance through the remaining workflow states before
-		// committing the terminal cancellation.
-		if j.state == Parsing {
-			if err := j.transitionLocked(Querying); err != nil {
-				return j.state, err
-			}
+		if err := j.transitionLocked(Cancelled); err != nil {
+			return j.state, err
 		}
-		if j.state == Querying {
-			if err := j.transitionLocked(Enriching); err != nil {
-				return j.state, err
-			}
-		}
-		outcome = Cancelled
+		return j.state, ErrCancelled
 	}
 	if err := j.transitionLocked(outcome); err != nil {
 		return j.state, err
@@ -132,9 +137,14 @@ func (j *Job) Restart() error {
 	if j.state != Parsing && j.state != Querying && j.state != Enriching {
 		return fmt.Errorf("%w: restart from %s", ErrInvalidTransition, j.state)
 	}
-	j.restartAttempts++
 	j.attempt++ // invalidate any late result from the lost worker
-	j.cancelRequested = false
+	if j.cancelRequested {
+		if err := j.transitionLocked(Cancelled); err != nil {
+			return err
+		}
+		return nil
+	}
+	j.restartAttempts++
 	if j.restartAttempts >= 3 {
 		return j.transitionLocked(Failed)
 	}
