@@ -1,0 +1,34 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: vulnscout
+          POSTGRES_USER: vulnscout
+          POSTGRES_PASSWORD: vulnscout
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vulnscout -d vulnscout"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://vulnscout:vulnscout@localhost:5432/vulnscout?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run tests and enforce core coverage
+        run: ./scripts/test.sh
