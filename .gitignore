@@ -1,0 +1,25 @@
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+
+# Go build, test, and profiling output
+/bin/
+/dist/
+*.test
+coverage.out
+coverage.html
+*.prof
+*.pprof
+
+# Local configuration and database artifacts
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.dump
+/pgdata/
