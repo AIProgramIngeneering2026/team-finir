@@ -101,7 +101,7 @@ func registry(t *testing.T, tools ...Tool) *Registry {
 	return r
 }
 
-func TestDispatcherSuccessfulLifecycle(t *testing.T) {
+func Test_dispatcher_successfulLifecycle_returnsResult(t *testing.T) {
 	r := registry(t, GoModParser{}, NpmLockParser{})
 	d := NewDispatcher(r, fakeSource{})
 	job := NewJob()
@@ -117,7 +117,7 @@ func TestDispatcherSuccessfulLifecycle(t *testing.T) {
 	}
 }
 
-func TestRegistryHasTwoParserTools(t *testing.T) {
+func Test_registry_twoParserTools_areRegistered(t *testing.T) {
 	r := registry(t, GoModParser{}, NpmLockParser{})
 	for _, name := range []string{"gomod", "npm"} {
 		if _, err := r.Get(name); err != nil {
@@ -126,7 +126,40 @@ func TestRegistryHasTwoParserTools(t *testing.T) {
 	}
 }
 
-func TestUnknownOperationAndInvalidParameters(t *testing.T) {
+type namedTool string
+
+func (t namedTool) Name() string { return string(t) }
+
+func Test_registry_invalidToolSets_returnToolError(t *testing.T) {
+	tests := []struct {
+		name    string
+		tools   []Tool
+		wantErr bool
+		wantFld string
+	}{
+		{name: "unique names", tools: []Tool{namedTool("one"), namedTool("two")}},
+		{name: "empty name", tools: []Tool{namedTool("")}, wantErr: true, wantFld: "tool"},
+		{name: "duplicate name", tools: []Tool{namedTool("same"), namedTool("same")}, wantErr: true, wantFld: "tool.name"},
+		{name: "nil tool", tools: []Tool{nil}, wantErr: true, wantFld: "tool"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewRegistry(tt.tools...)
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("NewRegistry() error = %v", err)
+				}
+				return
+			}
+			var toolErr *ToolError
+			if !errors.As(err, &toolErr) || toolErr.Code != CodeInvalidParams || toolErr.Field != tt.wantFld {
+				t.Fatalf("NewRegistry() error = %v, want invalid params at %q", err, tt.wantFld)
+			}
+		})
+	}
+}
+
+func Test_dispatcher_unknownOperationOrMissingFilename_returnsToolError(t *testing.T) {
 	d := NewDispatcher(registry(t, GoModParser{}, NpmLockParser{}), fakeSource{})
 	job := NewJob()
 	_, err := d.Run(context.Background(), job, "nope", "go.mod", strings.NewReader(""))
@@ -143,7 +176,7 @@ func TestUnknownOperationAndInvalidParameters(t *testing.T) {
 	}
 }
 
-func TestNpmParserHandlesScopedAndLinkedPackages(t *testing.T) {
+func Test_npmParser_scopedAndLinkedPackages_returnsExpectedPackages(t *testing.T) {
 	input := `{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/@scope/lib":{"version":"2.0.0"},"node_modules/local":{"version":"1.0.0","link":true}}}`
 	pkgs, unchecked, err := (NpmLockParser{}).Parse(context.Background(), strings.NewReader(input))
 	if err != nil {
@@ -157,7 +190,7 @@ func TestNpmParserHandlesScopedAndLinkedPackages(t *testing.T) {
 	}
 }
 
-func TestNpmParserRejectsMissingPackagesObject(t *testing.T) {
+func Test_npmParser_missingPackagesObject_returnsParseError(t *testing.T) {
 	for _, input := range []string{
 		`{"lockfileVersion":3}`,
 		`{"lockfileVersion":3,"packages":null}`,
@@ -170,7 +203,7 @@ func TestNpmParserRejectsMissingPackagesObject(t *testing.T) {
 	}
 }
 
-func TestGoModParserAppliesReplaceAndMarksLocal(t *testing.T) {
+func Test_goModParser_replaceDirectives_returnRemoteAndLocalPackages(t *testing.T) {
 	input := "module app\nrequire (\n example.com/remote v1.2.0\n example.com/local v1.0.0\n)\nreplace example.com/remote => example.org/fork v1.3.0\nreplace example.com/local => ../local\n"
 	pkgs, unchecked, err := (GoModParser{}).Parse(context.Background(), strings.NewReader(input))
 	if err != nil {
@@ -184,7 +217,7 @@ func TestGoModParserAppliesReplaceAndMarksLocal(t *testing.T) {
 	}
 }
 
-func TestToolFailureMovesJobToFailed(t *testing.T) {
+func Test_dispatcher_sourceFailure_marksJobFailed(t *testing.T) {
 	d := NewDispatcher(registry(t, GoModParser{}, NpmLockParser{}), fakeSource{queryErr: errors.New("OSV unavailable")})
 	job := NewJob()
 	_, err := d.Run(context.Background(), job, "gomod", "go.mod", strings.NewReader("module app\n"))
@@ -196,7 +229,7 @@ func TestToolFailureMovesJobToFailed(t *testing.T) {
 	}
 }
 
-func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
+func Test_job_invalidTransitionsAndAttacks_preserveInvariants(t *testing.T) {
 	t.Run("state transition API is not public", func(t *testing.T) {
 		if _, ok := reflect.TypeOf(&Job{}).MethodByName("Transition"); ok {
 			t.Fatal("Job exposes Transition; callers could bypass attempt checks")
@@ -345,7 +378,7 @@ func TestJobRejectsInvalidTransitionsAndAllSixAttacks(t *testing.T) {
 	})
 }
 
-func TestDispatcherCancellationWhileQueryingReturnsExplicitError(t *testing.T) {
+func Test_dispatcher_cancelWhileQuerying_returnsCancelledError(t *testing.T) {
 	source := &gatedSource{entered: make(chan struct{}), release: make(chan struct{})}
 	d := NewDispatcher(registry(t, GoModParser{}), source)
 	job := NewJob()
@@ -370,7 +403,7 @@ func TestDispatcherCancellationWhileQueryingReturnsExplicitError(t *testing.T) {
 	}
 }
 
-func TestCancelledQueryFailureDoesNotLookSuccessful(t *testing.T) {
+func Test_dispatcher_cancelAndQueryFailure_returnsCancelledError(t *testing.T) {
 	source := &gatedSource{
 		entered:  make(chan struct{}),
 		release:  make(chan struct{}),
@@ -396,7 +429,7 @@ func TestCancelledQueryFailureDoesNotLookSuccessful(t *testing.T) {
 	}
 }
 
-func TestCancellationBetweenEnrichmentCallsStopsNextCall(t *testing.T) {
+func Test_dispatcher_cancelBetweenEnrichmentCalls_skipsNextCall(t *testing.T) {
 	source := &gatedEnrichmentSource{entered: make(chan struct{}), release: make(chan struct{})}
 	d := NewDispatcher(registry(t, GoModParser{}), source)
 	job := NewJob()
@@ -421,7 +454,7 @@ func TestCancellationBetweenEnrichmentCallsStopsNextCall(t *testing.T) {
 	}
 }
 
-func TestDispatcherAcceptsAtMostOneConcurrentRun(t *testing.T) {
+func Test_dispatcher_concurrentRunOnOneJob_rejectsSecondRun(t *testing.T) {
 	p := &gatedParser{entered: make(chan struct{}), release: make(chan struct{})}
 	d := NewDispatcher(registry(t, p), fakeSource{})
 	job := NewJob()
@@ -444,7 +477,7 @@ func TestDispatcherAcceptsAtMostOneConcurrentRun(t *testing.T) {
 	}
 }
 
-func TestCancellationBeforeWorkIsTerminal(t *testing.T) {
+func Test_job_cancelBeforeWork_makesJobTerminal(t *testing.T) {
 	job := NewJob()
 	if err := job.Cancel(); err != nil {
 		t.Fatal(err)
@@ -454,7 +487,7 @@ func TestCancellationBeforeWorkIsTerminal(t *testing.T) {
 	}
 }
 
-func TestGoModParserReportsSyntaxError(t *testing.T) {
+func Test_goModParser_invalidSyntax_returnsParseError(t *testing.T) {
 	_, _, err := (GoModParser{}).Parse(context.Background(), strings.NewReader("require broken\n"))
 	var toolErr *ToolError
 	if !errors.As(err, &toolErr) || toolErr.Code != CodeManifestParse {

@@ -62,10 +62,17 @@ Go 1.26, PostgreSQL, `goose` (миграции), `testing` + testcontainers-go, 
 `gomod` и `npm` реализуют общий интерфейс `Parser`; Dispatcher не зависит от их конкретных типов и получает
 `VulnSource` через интерфейс. Веб-фреймворк и драйвер БД в ядро не входят.
 
-Запуск модульных тестов и проверок гонок:
+Запуск полного набора тестов и проверка порога покрытия ядра (не менее 75%):
 
 ```sh
-go test -race ./...
+./scripts/test.sh
+```
+
+Для ручного просмотра покрытия ядра:
+
+```sh
+go test -race -coverprofile=core.cover ./internal/core
+go tool cover -func=core.cover
 ```
 
 ## API и PostgreSQL (практика 4)
@@ -80,7 +87,7 @@ API-контракт находится в `docs/api/openapi.yaml`.
 docker compose up --build
 ```
 
-Одна команда запускает PostgreSQL и все тесты, включая race detector, goose миграции на пустой схеме, транзакционность, HTTP API и проверку
+Одна команда запускает PostgreSQL и все тесты, включая race detector, порог покрытия ядра, goose миграции на пустой схеме, транзакционность, HTTP API и проверку
 совпадения маршрутов с OpenAPI:
 
 ```sh
@@ -89,4 +96,7 @@ docker compose run --build --rm tests
 
 Для локального запуска тестов без Docker укажите `TEST_DATABASE_URL` для отдельной тестовой базы PostgreSQL:
 `TEST_DATABASE_URL=postgres://vulnscout:vulnscout@localhost:5432/vulnscout?sslmode=disable go test -race ./...`.
+
+GitHub Actions запускает тот же скрипт для каждого pull request. Чтобы тесты блокировали слияние, в настройках защиты
+ветки `main` нужно сделать обязательной успешную проверку `tests`.
 
