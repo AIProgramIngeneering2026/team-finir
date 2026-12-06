@@ -18,7 +18,10 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db         *sql.DB
+	workerConn *sql.Conn
+}
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
 	db, err := sql.Open("pgx", dsn)
@@ -38,8 +41,33 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	return s, nil
 }
-func (s *Store) Close() error                   { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.workerConn != nil {
+		_ = s.workerConn.Close() // Closing the session releases its advisory lock.
+	}
+	return s.db.Close()
+}
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// AcquireWorkerLock keeps this deployment to one active worker process per database.
+// The worker registry and cancellation contexts are intentionally process-local.
+func (s *Store) AcquireWorkerLock(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	var acquired bool
+	if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(724196131504)`).Scan(&acquired); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if !acquired {
+		_ = conn.Close()
+		return errors.New("another service instance already owns the scan worker lock")
+	}
+	s.workerConn = conn
+	return nil
+}
 func (s *Store) Migrate(ctx context.Context) error {
 	sub, err := fs.Sub(migrationFS, "migrations")
 	if err != nil {
@@ -100,9 +128,32 @@ func (s *Store) Create(ctx context.Context, r ports.Record, key string) (ports.R
 		return ports.Record{}, false, err
 	}
 	if key != "" {
-		_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_keys(project,key,request_hash,scan_id,expires_at) VALUES($1,$2,$3,$4,now()+interval '24 hours')`, r.Project, key, r.RequestHash, r.ID)
+		var inserted sql.Result
+		inserted, err = tx.ExecContext(ctx, `INSERT INTO idempotency_keys(project,key,request_hash,scan_id,expires_at) VALUES($1,$2,$3,$4,now()+interval '24 hours') ON CONFLICT (project,key) DO NOTHING`, r.Project, key, r.RequestHash, r.ID)
 		if err != nil {
 			return ports.Record{}, false, err
+		}
+		if n, rowsErr := inserted.RowsAffected(); rowsErr != nil {
+			return ports.Record{}, false, rowsErr
+		} else if n == 0 {
+			var priorID, priorHash string
+			if err = tx.QueryRowContext(ctx, `SELECT scan_id,request_hash FROM idempotency_keys WHERE project=$1 AND key=$2 AND expires_at>now()`, r.Project, key).Scan(&priorID, &priorHash); err != nil {
+				return ports.Record{}, false, err
+			}
+			if priorHash != r.RequestHash {
+				return ports.Record{}, false, ports.ErrIdempotencyConflict
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM scans WHERE id=$1`, r.ID); err != nil {
+				return ports.Record{}, false, err
+			}
+			prior, getErr := get(ctx, tx, priorID)
+			if getErr != nil {
+				return ports.Record{}, false, getErr
+			}
+			if err = tx.Commit(); err != nil {
+				return ports.Record{}, false, err
+			}
+			return prior, true, nil
 		}
 	}
 	if err = tx.Commit(); err != nil {
@@ -170,7 +221,12 @@ func (s *Store) List(ctx context.Context, project string, limit, offset int) ([]
 	return out, more, nil
 }
 func (s *Store) SetStatus(ctx context.Context, id, status string) error {
-	res, e := s.db.ExecContext(ctx, `UPDATE scans SET status=$1 WHERE id=$2 AND status IN ('created','parsing','querying','enriching')`, status, id)
+	res, e := s.db.ExecContext(ctx, `UPDATE scans SET status=$1 WHERE id=$2 AND (
+		(status='created' AND $1='parsing') OR
+		(status='parsing' AND $1 IN ('parsing','querying')) OR
+		(status='querying' AND $1 IN ('querying','enriching')) OR
+		(status='enriching' AND $1='enriching')
+	)`, status, id)
 	if e != nil {
 		return e
 	}
@@ -232,6 +288,8 @@ func (s *Store) Cancel(ctx context.Context, id string) (ports.Record, error) {
 	switch r.Status {
 	case "created":
 		_, e = tx.ExecContext(ctx, `UPDATE scans SET status='cancelled',cancel_requested=true WHERE id=$1`, id)
+		r.Status = "cancelled"
+		r.CancelRequested = true
 	case "parsing", "querying", "enriching":
 		_, e = tx.ExecContext(ctx, `UPDATE scans SET cancel_requested=true WHERE id=$1`, id)
 		r.CancelRequested = true
@@ -244,14 +302,21 @@ func (s *Store) Cancel(ctx context.Context, id string) (ports.Record, error) {
 	if e = tx.Commit(); e != nil {
 		return r, e
 	}
-	return s.Get(ctx, id)
+	return r, nil
 }
 func (s *Store) Recover(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE scans SET status=CASE WHEN attempts+1>=3 THEN 'failed' ELSE 'created' END,attempts=attempts+1,error_json=CASE WHEN attempts+1>=3 THEN '{"code":"worker_lost","message":"worker stopped unexpectedly"}'::jsonb ELSE NULL END WHERE status IN ('parsing','querying','enriching')`)
+	_, err := s.db.ExecContext(ctx, `UPDATE scans SET status=CASE WHEN cancel_requested THEN 'cancelled' WHEN attempts+1>=3 THEN 'failed' ELSE 'created' END,attempts=attempts+1,error_json=CASE WHEN cancel_requested THEN NULL WHEN attempts+1>=3 THEN '{"code":"worker_lost","message":"worker stopped unexpectedly"}'::jsonb ELSE NULL END,result_json=NULL,checked_at=NULL WHERE status IN ('parsing','querying','enriching')`)
 	return err
 }
 func (s *Store) Pending(ctx context.Context) ([]ports.Record, error) {
-	rows, e := s.db.QueryContext(ctx, `SELECT id FROM scans WHERE status='created' ORDER BY created_at`)
+	tx, e := s.db.BeginTx(ctx, nil)
+	if e != nil {
+		return nil, e
+	}
+	defer tx.Rollback()
+	rows, e := tx.QueryContext(ctx, `WITH pending AS (
+		SELECT id FROM scans WHERE status='created' ORDER BY created_at,id FOR UPDATE SKIP LOCKED
+	) UPDATE scans AS s SET status='parsing' FROM pending WHERE s.id=pending.id RETURNING s.id`)
 	if e != nil {
 		return nil, e
 	}
@@ -269,6 +334,9 @@ func (s *Store) Pending(ctx context.Context) ([]ports.Record, error) {
 		return nil, e
 	}
 	if e = rows.Close(); e != nil {
+		return nil, e
+	}
+	if e = tx.Commit(); e != nil {
 		return nil, e
 	}
 	out := make([]ports.Record, 0, len(ids))

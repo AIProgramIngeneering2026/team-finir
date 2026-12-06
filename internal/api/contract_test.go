@@ -51,7 +51,10 @@ func TestOpenAPIResponsesMatchImplementedStatusContract(t *testing.T) {
 		t.Fatal(e)
 	}
 	var doc struct {
-		Paths map[string]map[string]map[string]any `yaml:"paths"`
+		Paths      map[string]map[string]map[string]any `yaml:"paths"`
+		Components struct {
+			Responses map[string]map[string]any `yaml:"responses"`
+		} `yaml:"components"`
 	}
 	if e = yaml.Unmarshal(body, &doc); e != nil {
 		t.Fatal(e)
@@ -85,5 +88,16 @@ func TestOpenAPIResponsesMatchImplementedStatusContract(t *testing.T) {
 				t.Fatalf("response codes for %s: got %v, want %v", key, actual, expected)
 			}
 		}
+	}
+	methodNotAllowed, ok := doc.Components.Responses["MethodNotAllowed"]
+	if !ok {
+		t.Fatal("OpenAPI is missing MethodNotAllowed response")
+	}
+	headers, ok := methodNotAllowed["headers"].(map[string]any)
+	if !ok {
+		t.Fatal("MethodNotAllowed response must document the Allow header")
+	}
+	if _, ok = headers["Allow"]; !ok {
+		t.Fatal("MethodNotAllowed response does not document the Allow header")
 	}
 }

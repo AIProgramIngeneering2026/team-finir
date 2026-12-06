@@ -48,7 +48,7 @@ paths:
                   minLength: 1
                   maxLength: 100
                   pattern: '^[A-Za-z0-9._-]+$'
-                  description: Имя проекта. Группирует сканы в истории и задаёт область действия Idempotency-Key.
+                  description: Имя проекта. Группирует сканы в истории и задаёт область действия Idempotency-Key. Передаётся ровно одно значение.
                   example: payments-api
                 file:
                   type: string
@@ -56,6 +56,7 @@ paths:
                   description: |
                     Манифест зависимостей не больше 1 МБ.
                     Поддерживаются имена файлов `go.mod` и `package-lock.json`.
+                    Передаётся ровно один файл.
       responses:
         '202':
           description: Скан создан и поставлен в очередь.
@@ -83,9 +84,9 @@ paths:
         '400':
           description: |
             Некорректный запрос. Коды ошибок:
-            - `invalid_params` — нет поля `project` или `file`, неверный формат `project`;
+            - `invalid_params` — отсутствует или повторяется поле `project`/`file`, переданы лишние части или неверный формат `project`;
             - `unsupported_manifest` — нет парсера для этого имени файла;
-            - `invalid_idempotency_key` — ключ длиннее 255 символов.
+            - `invalid_idempotency_key` — пустой ключ или ключ длиннее 255 байт.
           content:
             application/json:
               schema:
@@ -124,7 +125,7 @@ paths:
                 error:
                   code: idempotency_key_reused
                   message: Idempotency-Key already used with a different request
-                  details: { field: Idempotency-Key, scan_id: 0f8c2f0e-5c1b-4d0b-9b8e-3f2a1c7d9e10 }
+                  details: { field: Idempotency-Key }
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '500':
@@ -334,6 +335,11 @@ components:
             $ref: '#/components/schemas/Error'
     MethodNotAllowed:
       description: HTTP-метод не поддерживается для этого пути, код `invalid_params`.
+      headers:
+        Allow:
+          description: Список методов, поддерживаемых этим путём.
+          schema:
+            type: string
       content:
         application/json:
           schema:

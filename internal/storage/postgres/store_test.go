@@ -16,8 +16,8 @@ func TestGooseMigrationsOnEmptyPostgresAndPersistence(t *testing.T) {
 	s := openTestStore(t, dsn)
 	ctx := context.Background()
 	var version, count int
-	if e := s.db.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version`).Scan(&version); e != nil || version != 1 {
-		t.Fatalf("goose version=%d err=%v", version, e)
+	if e := s.db.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version`).Scan(&version); e != nil || version != 2 {
+		t.Fatalf("goose version=%d, want 2, err=%v", version, e)
 	}
 	if e := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('scans','idempotency_keys')`).Scan(&count); e != nil || count != 2 {
 		t.Fatalf("tables=%d err=%v", count, e)
@@ -161,6 +161,64 @@ func TestCancellationWinsIfRequestedBeforeFinishCommit(t *testing.T) {
 	}
 	if got.Status != "cancelled" || len(got.Result) != 0 || got.CheckedAt != nil {
 		t.Fatalf("cancel lost to late finish: %+v", got)
+	}
+}
+
+func TestRecoverPreservesCancellationRequest(t *testing.T) {
+	s := openTestStore(t, testutil.PostgresDSN(t))
+	ctx := context.Background()
+	r := ports.Record{ID: "recover-cancel", Project: "p", Filename: "go.mod", Manifest: []byte("module x"), RequestHash: "h", Status: "parsing", CreatedAt: time.Now().UTC()}
+	if _, _, e := s.Create(ctx, r, ""); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.Cancel(ctx, r.ID); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.Recover(ctx); e != nil {
+		t.Fatal(e)
+	}
+	got, e := s.Get(ctx, r.ID)
+	if e != nil || got.Status != "cancelled" || len(got.Error) != 0 {
+		t.Fatalf("recovered cancelled scan=%+v err=%v", got, e)
+	}
+}
+
+func TestPendingClaimsEachScanOnlyOnce(t *testing.T) {
+	s := openTestStore(t, testutil.PostgresDSN(t))
+	ctx := context.Background()
+	for _, id := range []string{"pending-a", "pending-b"} {
+		r := ports.Record{ID: id, Project: "p", Filename: "go.mod", Manifest: []byte("module x"), RequestHash: "h", Status: "created", CreatedAt: time.Now().UTC()}
+		if _, _, e := s.Create(ctx, r, ""); e != nil {
+			t.Fatal(e)
+		}
+	}
+	first, e := s.Pending(ctx)
+	if e != nil || len(first) != 2 {
+		t.Fatalf("first claim=%d err=%v", len(first), e)
+	}
+	second, e := s.Pending(ctx)
+	if e != nil || len(second) != 0 {
+		t.Fatalf("second claim=%d err=%v", len(second), e)
+	}
+}
+
+func TestDatabaseRejectsUnknownScanStatus(t *testing.T) {
+	s := openTestStore(t, testutil.PostgresDSN(t))
+	r := ports.Record{ID: "invalid-status", Project: "p", Filename: "go.mod", Manifest: []byte("module x"), RequestHash: "h", Status: "invented", CreatedAt: time.Now().UTC()}
+	if _, _, e := s.Create(context.Background(), r, ""); e == nil {
+		t.Fatal("database accepted an unknown status")
+	}
+}
+
+func TestOnlyOneServiceInstanceCanOwnWorkers(t *testing.T) {
+	dsn := testutil.PostgresDSN(t)
+	first := openTestStore(t, dsn)
+	second := openTestStore(t, dsn)
+	if err := first.AcquireWorkerLock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.AcquireWorkerLock(context.Background()); err == nil {
+		t.Fatal("second service instance acquired the worker lock")
 	}
 }
 

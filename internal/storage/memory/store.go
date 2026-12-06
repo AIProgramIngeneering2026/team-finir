@@ -96,11 +96,13 @@ func (s *Store) List(_ context.Context, project string, limit, offset int) ([]po
 	return all[offset:end], more, nil
 }
 func (s *Store) Pending(_ context.Context) ([]ports.Record, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := make([]ports.Record, 0)
-	for _, r := range s.scans {
+	for id, r := range s.scans {
 		if r.Status == "created" {
+			r.Status = "parsing"
+			s.scans[id] = r
 			out = append(out, clone(r))
 		}
 	}
@@ -132,9 +134,11 @@ func (s *Store) SetStatus(_ context.Context, id, status string) error {
 	if !ok {
 		return ports.ErrNotFound
 	}
-	switch r.Status {
-	case "created", "parsing", "querying", "enriching":
-	default:
+	valid := (r.Status == "created" && status == "parsing") ||
+		(r.Status == "parsing" && (status == "parsing" || status == "querying")) ||
+		(r.Status == "querying" && (status == "querying" || status == "enriching")) ||
+		(r.Status == "enriching" && status == "enriching")
+	if !valid {
 		return ports.ErrNotFound
 	}
 	r.Status = status

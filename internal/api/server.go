@@ -56,10 +56,12 @@ type ScanError struct {
 }
 
 type Server struct {
-	store  ports.Store
-	runner Runner
-	mu     sync.Mutex
-	jobs   map[string]*runtimeJob
+	store    ports.Store
+	runner   Runner
+	mu       sync.Mutex
+	resumeMu sync.Mutex
+	resumed  bool
+	jobs     map[string]*runtimeJob
 }
 type runtimeJob struct{ cancel context.CancelFunc }
 
@@ -67,6 +69,11 @@ func New(store ports.Store, runner Runner) *Server {
 	return &Server{store: store, runner: runner, jobs: make(map[string]*runtimeJob)}
 }
 func (s *Server) Resume(ctx context.Context) error {
+	s.resumeMu.Lock()
+	defer s.resumeMu.Unlock()
+	if s.resumed {
+		return nil
+	}
 	if e := s.store.Recover(ctx); e != nil {
 		return e
 	}
@@ -77,6 +84,7 @@ func (s *Server) Resume(ctx context.Context) error {
 	for _, rec := range records {
 		go s.run(rec)
 	}
+	s.resumed = true
 	return nil
 }
 func (s *Server) Handler() http.Handler {
@@ -135,6 +143,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
+	if r.MultipartForm == nil || len(r.MultipartForm.Value) != 1 || len(r.MultipartForm.Value["project"]) != 1 || len(r.MultipartForm.File) != 1 || len(r.MultipartForm.File["file"]) != 1 {
+		fail(w, 400, "invalid_params", "exactly one project field and one file are required", "request")
+		return
+	}
 	project := r.FormValue("project")
 	if !projectPattern.MatchString(project) {
 		fail(w, 400, "invalid_params", "project must contain 1-100 letters, digits, dots, underscores or hyphens", "project")
@@ -162,7 +174,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	_, keyProvided := r.Header[http.CanonicalHeaderKey("Idempotency-Key")]
 	if keyProvided && (key == "" || len(key) > 255) {
-		fail(w, 400, "invalid_idempotency_key", "Idempotency-Key is too long", "Idempotency-Key")
+		fail(w, 400, "invalid_idempotency_key", "Idempotency-Key must contain 1-255 bytes", "Idempotency-Key")
 		return
 	}
 	id, e := newID()
@@ -185,7 +197,6 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if !replay && s.runner != nil {
 		go s.run(rec)
 	}
-	w.Header().Set("X-Request-ID", requestIDValue(r))
 	if replay {
 		w.Header().Set("Idempotent-Replayed", "true")
 		write(w, 200, created(rec))
@@ -207,7 +218,11 @@ func (s *Server) run(rec ports.Record) {
 	if status == "" {
 		status = "failed"
 	}
-	_ = s.store.Finish(context.Background(), rec.ID, status, report, scanErr)
+	var result any
+	if status == string(core.Done) || status == string(core.Partial) {
+		result = report
+	}
+	_ = s.store.Finish(context.Background(), rec.ID, status, result, scanErr)
 }
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	rec, e := s.store.Get(r.Context(), r.PathValue("id"))
@@ -279,7 +294,6 @@ func newID() (string, error) {
 	x := hex.EncodeToString(b)
 	return x[:8] + "-" + x[8:12] + "-" + x[12:16] + "-" + x[16:20] + "-" + x[20:], nil
 }
-func requestIDValue(r *http.Request) string { return r.Header.Get("X-Request-ID") }
 func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
@@ -302,6 +316,9 @@ func normalizeMuxErrors(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		if (rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed) && !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
 			if rec.Code == http.StatusMethodNotAllowed {
+				if allow := rec.Header().Get("Allow"); allow != "" {
+					w.Header().Set("Allow", allow)
+				}
 				fail(w, 405, "invalid_params", "method is not allowed", "")
 			} else {
 				fail(w, 404, "invalid_params", "endpoint not found", "")

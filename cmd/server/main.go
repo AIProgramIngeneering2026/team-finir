@@ -24,6 +24,9 @@ func main() {
 		log.Fatal("cannot connect to PostgreSQL or apply migrations")
 	}
 	defer store.Close()
+	if err := store.AcquireWorkerLock(context.Background()); err != nil {
+		log.Fatal("cannot acquire scan worker lock; run only one service instance per database")
+	}
 	runner, err := api.NewCoreRunner(osv.New())
 	if err != nil {
 		log.Fatal("cannot initialize scanner")

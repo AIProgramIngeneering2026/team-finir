@@ -29,6 +29,12 @@ type blockingRunner struct {
 	proceed chan struct{}
 }
 
+type failingRunner struct{}
+
+func (failingRunner) Run(context.Context, *core.Job, string, []byte, func(string) error) (string, Report, *ScanError) {
+	return string(core.Failed), Report{Summary: Summary{Packages: 99}}, &ScanError{Code: "failed", Message: "scan failed"}
+}
+
 func (r blockingRunner) Run(_ context.Context, job *core.Job, _ string, _ []byte, _ func(string) error) (string, Report, *ScanError) {
 	close(r.started)
 	<-r.proceed
@@ -112,6 +118,53 @@ func TestCreateThenGetResultAndReplay(t *testing.T) {
 	}
 }
 
+func TestRequestIDIsGeneratedAndInvalidInputIsNotEchoed(t *testing.T) {
+	for _, supplied := range []string{"", strings.Repeat("x", 65)} {
+		server, _ := testServer(t)
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("project", "id-test")
+		part, _ := mw.CreateFormFile("file", "go.mod")
+		_, _ = part.Write([]byte("module id-test"))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/v1/scans", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		if supplied != "" {
+			req.Header.Set("X-Request-ID", supplied)
+		}
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, req)
+		got := rr.Header().Get("X-Request-ID")
+		if got == "" || got == supplied {
+			t.Fatalf("request ID was not generated/replaced: supplied length=%d got=%q", len(supplied), got)
+		}
+	}
+}
+
+func TestFailedScanDoesNotExposeEmptyReport(t *testing.T) {
+	store := memory.New()
+	server := New(store, failingRunner{})
+	created := createRequest(t, server.Handler(), "failed", "go.mod", []byte("module failed"), "")
+	id := decodeMap(t, created)["id"].(string)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/scans/"+id, nil))
+		body := decodeMap(t, rr)
+		if body["status"] == "failed" {
+			if _, hasSummary := body["summary"]; hasSummary {
+				t.Fatalf("failed scan returned a report: %s", rr.Body)
+			}
+			if body["error"] == nil {
+				t.Fatalf("failed scan omitted error: %s", rr.Body)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	t.Fatal("failed scan did not finish")
+}
+
 func TestErrorsUseUnifiedShapeAndMeaningfulStatus(t *testing.T) {
 	server, _ := testServer(t)
 	h := server.Handler()
@@ -148,7 +201,7 @@ func TestErrorsUseUnifiedShapeAndMeaningfulStatus(t *testing.T) {
 }
 
 func TestSameKeyDifferentBodyReturns422(t *testing.T) {
-	server, _ := testServer(t)
+	server, store := testServer(t)
 	h := server.Handler()
 	first := createRequest(t, h, "p", "go.mod", []byte("module one"), "stable-key")
 	if first.Code != 202 {
@@ -161,6 +214,14 @@ func TestSameKeyDifferentBodyReturns422(t *testing.T) {
 	e := decodeMap(t, second)["error"].(map[string]any)
 	if e["code"] != "idempotency_key_reused" {
 		t.Fatalf("unexpected error: %#v", e)
+	}
+	replay := createRequest(t, h, "p", "go.mod", []byte("module one"), "stable-key")
+	if replay.Code != http.StatusOK || decodeMap(t, replay)["id"] != decodeMap(t, first)["id"] {
+		t.Fatalf("original request was changed by conflict: %d %s", replay.Code, replay.Body)
+	}
+	rec, err := store.Get(context.Background(), decodeMap(t, first)["id"].(string))
+	if err != nil || string(rec.Manifest) != "module one" {
+		t.Fatalf("stored manifest changed after conflict: %q err=%v", rec.Manifest, err)
 	}
 }
 
@@ -195,8 +256,26 @@ func TestListPaginationAndCancel(t *testing.T) {
 	}
 	wrongMethod := httptest.NewRecorder()
 	h.ServeHTTP(wrongMethod, httptest.NewRequest(http.MethodPatch, "/v1/scans/whatever", nil))
-	if wrongMethod.Code != 405 || decodeMap(t, wrongMethod)["error"].(map[string]any)["code"] != "invalid_params" {
+	if wrongMethod.Code != 405 || decodeMap(t, wrongMethod)["error"].(map[string]any)["code"] != "invalid_params" || wrongMethod.Header().Get("Allow") == "" {
 		t.Fatalf("method error contract mismatch: %d %s", wrongMethod.Code, wrongMethod.Body)
+	}
+}
+
+func TestRequestRejectsRepeatedMultipartFields(t *testing.T) {
+	server, _ := testServer(t)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("project", "valid")
+	_ = mw.WriteField("project", "invalid value")
+	part, _ := mw.CreateFormFile("file", "go.mod")
+	_, _ = part.Write([]byte("module repeated"))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/v1/scans", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rr := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest || decodeMap(t, rr)["error"].(map[string]any)["code"] != "invalid_params" {
+		t.Fatalf("repeated multipart field accepted: %d %s", rr.Code, rr.Body)
 	}
 }
 
