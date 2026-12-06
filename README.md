@@ -82,6 +82,7 @@ go tool cover -func=core.cover
 сканы. Ядро не импортирует хранилище: API использует порт `ports.Store`; PostgreSQL — production-адаптер, а
 in-memory адаптер остаётся для быстрых модульных тестов. Проверка манифеста выполняется в фоне через OSV.dev.
 API-контракт находится в `docs/api/openapi.yaml`.
+Внешний контракт OSV, таймауты и правила повторов описаны в [docs/osv-integration.md](docs/osv-integration.md).
 
 ```sh
 docker compose up --build
