@@ -11,6 +11,7 @@ import (
 
 type Record struct {
 	ID              string          `json:"id"`
+	OriginRequestID string          `json:"-"`
 	Project         string          `json:"project"`
 	Filename        string          `json:"filename"`
 	Manifest        []byte          `json:"-"`

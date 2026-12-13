@@ -29,6 +29,10 @@ func TestPostgresHTTPScanPersistsAcrossStoreRestart(t *testing.T) {
 	if created.Code != 202 {
 		t.Fatalf("create status=%d body=%s", created.Code, created.Body)
 	}
+	createRequestID := created.Header().Get("X-Request-ID")
+	if createRequestID == "" {
+		t.Fatal("create response omitted X-Request-ID")
+	}
 	id := decodeMap(t, created)["id"].(string)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -42,7 +46,7 @@ func TestPostgresHTTPScanPersistsAcrossStoreRestart(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	rec, e := store.Get(context.Background(), id)
-	if e != nil || rec.Status != "done" || len(rec.Result) == 0 {
+	if e != nil || rec.Status != "done" || len(rec.Result) == 0 || rec.OriginRequestID != createRequestID {
 		t.Fatalf("scan was not completed: %+v err=%v", rec, e)
 	}
 	if e = store.Close(); e != nil {
@@ -53,6 +57,10 @@ func TestPostgresHTTPScanPersistsAcrossStoreRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer reopened.Close()
+	persisted, e := reopened.Get(context.Background(), id)
+	if e != nil || persisted.OriginRequestID != createRequestID {
+		t.Fatalf("creation correlation id did not survive PostgreSQL restart: %+v err=%v", persisted, e)
+	}
 	handler := New(reopened, nil).Handler()
 	got := httptest.NewRecorder()
 	handler.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/v1/scans/"+id, nil))

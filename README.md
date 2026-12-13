@@ -101,3 +101,53 @@ docker compose run --build --rm tests
 GitHub Actions запускает тот же скрипт для каждого pull request. Чтобы тесты блокировали слияние, в настройках защиты
 ветки `main` нужно сделать обязательной успешную проверку `tests`.
 
+## Диагностика и воспроизводимый запуск (практика 7)
+
+Скопируйте пример локальных настроек или используйте его напрямую:
+
+```sh
+docker compose --env-file .env.example up --build -d
+```
+
+Файл `.env.example` содержит только локальные значения по умолчанию и не содержит токенов. Compose поднимает PostgreSQL
+и приложение; goose применяет новые миграции при старте. Демо-скан можно создать и проверить через API:
+
+```sh
+./scripts/p7-demo.sh
+```
+
+Проверки состояния:
+
+```sh
+curl -i http://localhost:8080/healthz  # liveness, не зависит от PostgreSQL
+curl -i http://localhost:8080/readyz   # readiness, проверяет соединение с PostgreSQL
+```
+
+Чтобы проверить восстановление readiness без перезапуска приложения, остановите только БД, запросите оба endpoint,
+затем запустите БД обратно:
+
+```sh
+docker compose stop db
+curl -i http://localhost:8080/readyz
+curl -i http://localhost:8080/healthz
+docker compose start db
+docker compose ps
+curl -i http://localhost:8080/readyz
+```
+
+`/readyz` возвращает `503`, пока PostgreSQL недоступен; liveness остаётся `200`. Для проверки записей из миграции
+запросите ID, который напечатал `p7-demo.sh`: скан хранится в PostgreSQL и доступен через `GET /v1/scans/{id}`.
+Предыдущая реализация с in-memory хранилищем не сохраняла записи между перезапусками, поэтому демонстрационный набор
+загружается в PostgreSQL через API, а не переносится из непостоянной памяти.
+
+HTTP-запрос получает `X-Request-ID` (входное безопасное значение используется, отсутствующее или некорректное
+генерируется). Ответ возвращает ID. JSON-логи идут в stdout и содержат время, уровень, `event`, `correlation_id`,
+`operation`, `job_id` и исход/код ошибки. В журнал не попадают query string, тело манифеста или ответ внешнего API.
+ID запроса создания сохраняется в PostgreSQL, поэтому запись фонового Job остаётся связанной с запросом и после
+перезапуска.
+
+`go test ./internal/api -run TestLogsCorrelateSuccessfulAndFailedJobsWithoutManifestSecrets -v` воспроизводит успешный
+ответ fake OSV и отказ `503`; тест проверяет жизненный цикл Job, связь create/status запросов и отсутствие тестовых
+секретов в журнале. `docker compose run --build --rm tests` запускает полный набор проверок. Остановка окружения без
+удаления данных PostgreSQL: `docker compose down`.
+
