@@ -16,14 +16,14 @@ func TestGooseMigrationsOnEmptyPostgresAndPersistence(t *testing.T) {
 	s := openTestStore(t, dsn)
 	ctx := context.Background()
 	var version, count int
-	if e := s.db.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version`).Scan(&version); e != nil || version != 2 {
-		t.Fatalf("goose version=%d, want 2, err=%v", version, e)
+	if e := s.db.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version`).Scan(&version); e != nil || version != 3 {
+		t.Fatalf("goose version=%d, want 3, err=%v", version, e)
 	}
 	if e := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('scans','idempotency_keys')`).Scan(&count); e != nil || count != 2 {
 		t.Fatalf("tables=%d err=%v", count, e)
 	}
 	body := []byte("module example")
-	r := ports.Record{ID: "scan-one", Project: "p", Filename: "go.mod", Manifest: body, RequestHash: ports.RequestHash("go.mod", body), Status: "created", CreatedAt: time.Now().UTC()}
+	r := ports.Record{ID: "scan-one", Project: "p", Filename: "go.mod", Manifest: body, RequestHash: ports.RequestHash("go.mod", body), Status: "created", CreatedAt: time.Now().UTC(), OriginRequestID: "request-source-1"}
 	if _, _, e := s.Create(ctx, r, "persist-key"); e != nil {
 		t.Fatal(e)
 	}
@@ -33,7 +33,7 @@ func TestGooseMigrationsOnEmptyPostgresAndPersistence(t *testing.T) {
 	// Reopening applies no duplicate migration and the Job remains persisted.
 	reopened := openTestStore(t, dsn)
 	got, e := reopened.Get(ctx, r.ID)
-	if e != nil || got.Status != "created" || string(got.Manifest) != "module example" {
+	if e != nil || got.Status != "created" || string(got.Manifest) != "module example" || got.OriginRequestID != r.OriginRequestID {
 		t.Fatalf("persisted scan=%+v err=%v", got, e)
 	}
 	duplicate := r

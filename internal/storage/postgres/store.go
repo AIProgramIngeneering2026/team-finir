@@ -123,7 +123,7 @@ func (s *Store) Create(ctx context.Context, r ports.Record, key string) (ports.R
 			return ports.Record{}, false, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO scans(id,project,filename,manifest,request_hash,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, r.ID, r.Project, r.Filename, r.Manifest, r.RequestHash, r.Status, r.CreatedAt.UTC())
+	_, err = tx.ExecContext(ctx, `INSERT INTO scans(id,project,filename,manifest,request_hash,status,created_at,origin_request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, r.ID, r.Project, r.Filename, r.Manifest, r.RequestHash, r.Status, r.CreatedAt.UTC(), r.OriginRequestID)
 	if err != nil {
 		return ports.Record{}, false, err
 	}
@@ -170,7 +170,7 @@ func get(ctx context.Context, q queryer, id string) (ports.Record, error) {
 	var r ports.Record
 	var checked sql.NullTime
 	var result, errorJSON []byte
-	err := q.QueryRowContext(ctx, `SELECT id,project,filename,manifest,request_hash,status,created_at,checked_at,result_json,error_json,attempts,cancel_requested FROM scans WHERE id=$1`, id).Scan(&r.ID, &r.Project, &r.Filename, &r.Manifest, &r.RequestHash, &r.Status, &r.CreatedAt, &checked, &result, &errorJSON, &r.Attempts, &r.CancelRequested)
+	err := q.QueryRowContext(ctx, `SELECT id,project,filename,manifest,request_hash,status,created_at,checked_at,result_json,error_json,attempts,cancel_requested,origin_request_id FROM scans WHERE id=$1`, id).Scan(&r.ID, &r.Project, &r.Filename, &r.Manifest, &r.RequestHash, &r.Status, &r.CreatedAt, &checked, &result, &errorJSON, &r.Attempts, &r.CancelRequested, &r.OriginRequestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ports.ErrNotFound
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -23,6 +24,8 @@ import (
 const maxManifest = 1 << 20
 
 var projectPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+var jobIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 
 type Finding struct {
 	Package      string `json:"package"`
@@ -58,6 +61,7 @@ type ScanError struct {
 type Server struct {
 	store    ports.Store
 	runner   Runner
+	logger   *slog.Logger
 	mu       sync.Mutex
 	resumeMu sync.Mutex
 	resumed  bool
@@ -66,7 +70,13 @@ type Server struct {
 type runtimeJob struct{ cancel context.CancelFunc }
 
 func New(store ports.Store, runner Runner) *Server {
-	return &Server{store: store, runner: runner, jobs: make(map[string]*runtimeJob)}
+	return NewWithLogger(store, runner, slog.Default())
+}
+func NewWithLogger(store ports.Store, runner Runner, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Server{store: store, runner: runner, logger: logger, jobs: make(map[string]*runtimeJob)}
 }
 func (s *Server) Resume(ctx context.Context) error {
 	s.resumeMu.Lock()
@@ -92,7 +102,7 @@ func (s *Server) Handler() http.Handler {
 	for _, route := range s.routes() {
 		m.HandleFunc(route.Method+" "+route.Path, route.Handler)
 	}
-	return requestID(normalizeMuxErrors(m))
+	return requestID(s.logRequests(normalizeMuxErrors(m)))
 }
 
 type Route struct {
@@ -184,7 +194,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	hash := ports.RequestHash(header.Filename, body)
-	rec := ports.Record{ID: id, Project: project, Filename: header.Filename, Manifest: body, RequestHash: hash, Status: "created", CreatedAt: now}
+	rec := ports.Record{ID: id, Project: project, Filename: header.Filename, Manifest: body, RequestHash: hash, Status: "created", CreatedAt: now, OriginRequestID: requestIDFrom(r.Context())}
 	rec, replay, e := s.store.Create(r.Context(), rec, key)
 	if e != nil {
 		if errors.Is(e, ports.ErrIdempotencyConflict) {
@@ -194,6 +204,13 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "storage_unavailable", "storage is unavailable", "")
 		return
 	}
+	s.logger.InfoContext(r.Context(), "scan.created",
+		slog.String("event", "scan.created"),
+		slog.String("correlation_id", requestIDFrom(r.Context())),
+		slog.String("job_id", rec.ID),
+		slog.String("operation", "scan.create"),
+		slog.Bool("replayed", replay),
+	)
 	if !replay && s.runner != nil {
 		go s.run(rec)
 	}
@@ -210,6 +227,16 @@ func created(r ports.Record) map[string]any {
 func (s *Server) run(rec ports.Record) {
 	ctx, cancel := context.WithCancel(context.Background())
 	job := core.NewJob()
+	operation := "gomod"
+	if rec.Filename == "package-lock.json" {
+		operation = "npm"
+	}
+	jobAttrs := []any{
+		slog.String("correlation_id", rec.OriginRequestID),
+		slog.String("job_id", rec.ID),
+		slog.String("operation", operation),
+	}
+	s.logger.InfoContext(ctx, "job.started", append([]any{slog.String("event", "job.started")}, jobAttrs...)...)
 	s.mu.Lock()
 	s.jobs[rec.ID] = &runtimeJob{cancel: func() { _ = job.Cancel() }}
 	s.mu.Unlock()
@@ -222,7 +249,44 @@ func (s *Server) run(rec ports.Record) {
 	if status == string(core.Done) || status == string(core.Partial) {
 		result = report
 	}
-	_ = s.store.Finish(context.Background(), rec.ID, status, result, scanErr)
+	finishErr := s.store.Finish(context.Background(), rec.ID, status, result, scanErr)
+	if errors.Is(finishErr, ports.ErrNotFound) && status == string(core.Cancelled) {
+		// Cancel may have made a still-queued scan terminal before its goroutine
+		// reaches Finish. Treat that already-persisted terminal state as success.
+		if persisted, err := s.store.Get(context.Background(), rec.ID); err == nil && persisted.Status == string(core.Cancelled) {
+			finishErr = nil
+		}
+	}
+	finalStatus := status
+	if finishErr == nil {
+		if persisted, err := s.store.Get(context.Background(), rec.ID); err == nil {
+			finalStatus = persisted.Status
+		}
+	}
+	level := slog.LevelInfo
+	outcome := "success"
+	errorCode := ""
+	if finishErr != nil {
+		level = slog.LevelError
+		outcome = "error"
+		errorCode = "storage_unavailable"
+	} else if scanErr != nil {
+		level = slog.LevelWarn
+		outcome = "failure"
+		errorCode = scanErr.Code
+	} else if finalStatus == string(core.Failed) || finalStatus == string(core.Cancelled) {
+		level = slog.LevelWarn
+		outcome = finalStatus
+	}
+	attrs := []any{slog.String("event", "job.finished"), slog.String("outcome", outcome), slog.String("status", finalStatus)}
+	if finalStatus != status {
+		attrs = append(attrs, slog.String("runner_status", status))
+	}
+	if errorCode != "" {
+		attrs = append(attrs, slog.String("error_code", errorCode))
+	}
+	attrs = append(attrs, jobAttrs...)
+	s.logger.Log(ctx, level, "job.finished", attrs...)
 }
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	rec, e := s.store.Get(r.Context(), r.PathValue("id"))
@@ -278,7 +342,9 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	write(w, 202, map[string]any{"id": rec.ID, "status": rec.Status, "cancel_requested": rec.CancelRequested})
 }
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	if e := s.store.Ping(r.Context()); e != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if e := s.store.Ping(ctx); e != nil {
 		fail(w, 503, "storage_unavailable", "storage is unavailable", "")
 		return
 	}
@@ -297,17 +363,107 @@ func newID() (string, error) {
 func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if len(id) > 64 || strings.ContainsAny(id, "\r\n") {
+		if !requestIDPattern.MatchString(id) {
 			id = ""
 		}
 		if id == "" {
-			b := make([]byte, 8)
-			_, _ = rand.Read(b)
-			id = hex.EncodeToString(b)
+			generated, err := newID()
+			if err != nil {
+				generated = strconv.FormatInt(time.Now().UnixNano(), 16)
+			}
+			id = generated
 		}
 		w.Header().Set("X-Request-ID", id)
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, id)))
 	})
+}
+
+type requestIDContextKey struct{}
+
+func requestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDContextKey{}).(string)
+	return id
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		capture := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(capture, r)
+		status := capture.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		attrs := []any{
+			slog.String("event", "http.request.completed"),
+			slog.String("correlation_id", requestIDFrom(r.Context())),
+			slog.String("operation", requestOperation(r.Method, r.URL.Path)),
+			slog.String("method", r.Method),
+			slog.Int("status", status),
+			slog.Duration("duration", time.Since(started)),
+		}
+		if id := jobIDFromPath(r.URL.Path); id != "" {
+			attrs = append(attrs, slog.String("job_id", id))
+		}
+		level := slog.LevelInfo
+		if status >= http.StatusInternalServerError {
+			level = slog.LevelError
+		}
+		s.logger.Log(r.Context(), level, "http.request.completed", attrs...)
+	})
+}
+
+func requestOperation(method, path string) string {
+	switch {
+	case method == http.MethodPost && path == "/v1/scans":
+		return "scan.create"
+	case method == http.MethodGet && path == "/v1/scans":
+		return "scan.list"
+	case method == http.MethodGet && jobIDFromPath(path) != "":
+		return "scan.get"
+	case method == http.MethodPost && strings.HasSuffix(path, "/cancel"):
+		return "scan.cancel"
+	case method == http.MethodGet && path == "/healthz":
+		return "health.liveness"
+	case method == http.MethodGet && path == "/readyz":
+		return "health.readiness"
+	default:
+		return "http.unknown"
+	}
+}
+
+func jobIDFromPath(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 3 && len(parts) != 4 {
+		return ""
+	}
+	if parts[0] != "v1" || parts[1] != "scans" || !jobIDPattern.MatchString(parts[2]) {
+		return ""
+	}
+	if len(parts) == 4 && parts[3] != "cancel" {
+		return ""
+	}
+	return parts[2]
 }
 
 func normalizeMuxErrors(next http.Handler) http.Handler {

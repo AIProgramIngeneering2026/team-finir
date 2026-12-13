@@ -22,13 +22,15 @@ services:
     environment:
       DATABASE_URL: postgres://vulnscout:vulnscout@db:5432/vulnscout?sslmode=disable
       ADDR: :8080
+      OSV_BASE_URL: ${OSV_BASE_URL:-https://api.osv.dev/v1}
     ports:
-      - "8080:8080"
+      - "${APP_PORT:-8080}:8080"
     depends_on:
       db:
         condition: service_healthy
 
   tests:
+    profiles: ["test"]
     build:
       context: .
       target: dev
